@@ -1,17 +1,23 @@
 package co.com.techskill.lab2.library.service.dummy;
 
 import co.com.techskill.lab2.library.domain.dto.PetitionDTO;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
+import io.github.resilience4j.reactor.circuitbreaker.operator.CircuitBreakerOperator;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.time.Duration;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeoutException;
 
 @Service
 public class PetitionService {
     private final List<PetitionDTO> petitions = new ArrayList<>();
+    private final CircuitBreaker circuitBreaker;
 
     public PetitionService(){
         petitions.add(new PetitionDTO("09c09cc8-b", "LEND", 5, "6600ab76-3", LocalDate.parse("2025-07-25")));
@@ -34,6 +40,13 @@ public class PetitionService {
         petitions.add(new PetitionDTO("0ff09c9e-5", "LEND", 6, "11b553eb-b", LocalDate.parse("2025-07-25")));
         petitions.add(new PetitionDTO("86084e60-e", "RETURN", 7, "11b553eb-b", LocalDate.parse("2025-07-25")));
         petitions.add(new PetitionDTO("742330cf-0", "LEND", 6, "12a13228-0", LocalDate.parse("2025-07-25")));
+
+        CircuitBreakerConfig config = CircuitBreakerConfig.custom()
+                .failureRateThreshold(50)
+                .waitDurationInOpenState(Duration.ofSeconds(5))
+                .slidingWindowSize(5)
+                .build();
+        this.circuitBreaker = CircuitBreaker.of("petitionService", config);
     }
 
     public Flux<PetitionDTO> dummyFindAll(){
@@ -48,5 +61,27 @@ public class PetitionService {
         );
     }
 
-    //TO - DO: Challenge #1
+    public Flux<String> processReturns() {
+        return Flux.fromIterable(petitions)
+                .filter(p -> "RETURN".equals(p.getType()))
+                .flatMap(this::simulateProcessing)
+                .transformDeferred(CircuitBreakerOperator.of(circuitBreaker))
+                .retry(2)
+                .timeout(Duration.ofSeconds(2))
+                .onErrorResume(TimeoutException.class, e ->
+                        Mono.just("⚠ Timeout: la petición tardó demasiado"))
+                .onErrorResume(e ->
+                        Mono.just("⚠ Error procesando petición RETURN: " + e.getMessage()));
+    }
+
+    private Mono<String> simulateProcessing(PetitionDTO petition) {
+        return Mono.defer(() -> {
+            long days = Duration.between(petition.getSentAt().atStartOfDay(), LocalDate.now().atStartOfDay()).toDays();
+            if (days > 3) {
+                return Mono.error(new RuntimeException("Petición RETURN vencida (>3 días)"));
+            }
+            return Mono.delay(Duration.ofSeconds(1))
+                    .thenReturn("✅ Procesada RETURN " + petition.getPetitionId());
+        });
+    }
 }
